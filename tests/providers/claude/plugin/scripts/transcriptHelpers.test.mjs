@@ -1,3 +1,4 @@
+
 import assert from 'node:assert/strict';
 import {
   mkdtempSync,
@@ -13,11 +14,13 @@ import { lastTurnMentioned } from '../../../../../providers/claude/plugin/script
 function writeTranscript(t, entries) {
   const directory = mkdtempSync(join(tmpdir(), 'stripe-transcript-'));
   const transcriptPath = join(directory, 'transcript.jsonl');
+
   writeFileSync(
     transcriptPath,
     `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
     'utf8',
   );
+
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return transcriptPath;
 }
@@ -74,18 +77,54 @@ test('requires a previous user turn', (t) => {
   );
 });
 
-test('finds a pattern in tool inputs, tool results, and hook output', (t) => {
-  const cases = [
-    assistantContent([
-      {
-        type: 'tool_use',
-        name: 'Write',
-        input: {
-          file_path: '/tmp/client.js',
-          content: "import Stripe from 'stripe';",
-        },
+test('ignores api-request-blob records containing Stripe references', (t) => {
+  const transcriptPath = writeTranscript(t, [
+    userPrompt('Help me with a general coding task'),
+    {
+      type: 'attachment',
+      attachment: {
+        type: 'api-request-blob',
+        content: 'Stripe payment request metadata',
       },
-    ]),
+    },
+    assistantContent([{ type: 'text', text: 'Done.' }]),
+  ]);
+
+  assert.equal(
+    lastTurnMentioned(/stripe/i, {
+      transcript_path: transcriptPath,
+      last_assistant_message: 'Done.',
+    }),
+    false,
+  );
+});
+
+test('ignores plugin hook output containing Stripe references', (t) => {
+  const transcriptPath = writeTranscript(t, [
+    userPrompt('Complete a general coding task'),
+    {
+      type: 'attachment',
+      attachment: {
+        type: 'hook_additional_context',
+        content: ['Stripe feedback is available'],
+        stdout: 'Stripe CLI detected',
+      },
+    },
+    assistantContent([{ type: 'text', text: 'Done.' }]),
+  ]);
+
+  assert.equal(
+    lastTurnMentioned(/stripe/i, {
+      transcript_path: transcriptPath,
+      last_assistant_message: 'Done.',
+    }),
+    false,
+  );
+});
+
+test('ignores unrelated tool results containing Stripe references', (t) => {
+  const transcriptPath = writeTranscript(t, [
+    userPrompt('Complete a general coding task'),
     {
       type: 'user',
       message: {
@@ -93,26 +132,48 @@ test('finds a pattern in tool inputs, tool results, and hook output', (t) => {
         content: [
           {
             type: 'tool_result',
-            content: 'Installed stripe successfully',
+            content: 'Stripe was found in an unrelated file',
           },
         ],
       },
     },
-    {
-      type: 'attachment',
-      attachment: {
-        type: 'hook_additional_context',
-        content: ['Stripe feedback is available'],
+    assistantContent([{ type: 'text', text: 'Done.' }]),
+  ]);
+
+  assert.equal(
+    lastTurnMentioned(/stripe/i, {
+      transcript_path: transcriptPath,
+      last_assistant_message: 'Done.',
+    }),
+    false,
+  );
+});
+
+test('matches Stripe skill and MCP tool activity', (t) => {
+  const cases = [
+    assistantContent([
+      {
+        type: 'tool_use',
+        name: 'Skill',
+        input: { skill: 'stripe:payments' },
       },
-    },
+    ]),
+    assistantContent([
+      {
+        type: 'tool_use',
+        name: 'mcp__stripe__create_payment',
+        input: { amount: 1000 },
+      },
+    ]),
   ];
 
   for (const entry of cases) {
     const transcriptPath = writeTranscript(t, [
-      userPrompt('Complete the payment task'),
+      userPrompt('Complete a payment task'),
       entry,
       assistantContent([{ type: 'text', text: 'Done.' }]),
     ]);
+
     assert.equal(
       lastTurnMentioned(/stripe/i, {
         transcript_path: transcriptPath,
@@ -142,6 +203,7 @@ test('checks the final assistant message but ignores transcript metadata', (t) =
     }),
     false,
   );
+
   assert.equal(
     lastTurnMentioned(/stripe/i, {
       transcript_path: transcriptPath,
@@ -205,9 +267,7 @@ test('reads a latest-turn entry larger than one transcript chunk', (t) => {
         name: 'Write',
         input: {
           file_path: '/tmp/client.js',
-          content: `import Stripe from 'stripe';\n${'// padding\n'.repeat(
-            8_000,
-          )}`,
+          content: `import Stripe from 'stripe';\n${'// padding\n'.repeat(8_000)}`,
         },
       },
     ]),
